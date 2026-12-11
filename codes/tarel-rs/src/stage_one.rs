@@ -24,13 +24,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
-use takens_rp::book::reconstruct;
+use takens_rp::book::{dedup_consecutive, reconstruct};
 use takens_rp::bucketer::{
     Bucket, EventBucketer, InfoTimeBucketer, PhysicalBucketer, calibrate_info_time_threshold,
     run_bucketer,
 };
 use takens_rp::distance::DistanceMetric;
-use takens_rp::ingest::read_deltas;
+use takens_rp::ingest::{SnapshotTs, discover_parquet_files, read_deltas, read_snapshots_dir};
 use takens_rp::represent::K_BINS_PER_SIDE;
 use takens_rp::types::LobSnapshot;
 
@@ -90,6 +90,12 @@ pub struct StageOneOptions {
     pub metric: DistanceMetric,
     /// α for the price/volume subspace combination. Defaults to 0.5.
     pub alpha: f64,
+    /// Drop consecutive identical snapshots before bucketing, so the
+    /// event clock counts distinct book states.
+    pub dedup: bool,
+    /// Optional inclusive time window `[t0, t1]` in ns (UTC epoch).
+    /// Snapshots outside it are dropped before dedup and bucketing.
+    pub window_ns: Option<(u64, u64)>,
 }
 
 impl Default for StageOneOptions {
@@ -99,6 +105,8 @@ impl Default for StageOneOptions {
             full: false,
             metric: DistanceMetric::Euclidean,
             alpha: 0.5,
+            dedup: true,
+            window_ns: None,
         }
     }
 }
@@ -186,17 +194,62 @@ fn run_stage_one_inner(
 ) -> Result<StageOneOutcome> {
     let cell_id = cell.id();
 
-    // 1. Ingest.
-    let batches = read_deltas(parquet_path).with_context(|| {
-        format!("read_deltas({})", parquet_path.display())
-    })?;
-    tracing::info!(batches = batches.len(), "ingest_complete");
-
-    // 2. Reconstruct.
-    let snapshots = reconstruct(&batches, K_BINS_PER_SIDE)
-        .with_context(|| "book::reconstruct")?;
+    // 1–2. Ingest + reconstruct. A directory input is read as full
+    // snapshots (source timestamp, no replay); a file
+    // input is the legacy consolidated delta stream.
+    let snapshot_input = parquet_path.is_dir();
+    let mut ingest_report = serde_json::Map::new();
+    let snapshots = if snapshot_input {
+        let (snaps, rep) = read_snapshots_dir(parquet_path, K_BINS_PER_SIDE, SnapshotTs::Source)
+            .with_context(|| format!("read_snapshots_dir({})", parquet_path.display()))?;
+        tracing::info!(?rep, "snapshot_ingest_complete");
+        ingest_report.insert("mode".into(), "full_snapshots".into());
+        ingest_report.insert("timestamp".into(), "source_orderbook_ts_us (local fallback)".into());
+        ingest_report.insert("files".into(), rep.files.into());
+        ingest_report.insert("rows".into(), rep.rows.into());
+        ingest_report.insert("batches".into(), rep.batches.into());
+        ingest_report.insert("snapshots_valid".into(), rep.snapshots.into());
+        ingest_report.insert("batches_rejected".into(), rep.rejected.into());
+        ingest_report.insert("ts_fallback_local_rows".into(), rep.ts_fallback_local.into());
+        ingest_report.insert("non_monotone".into(), rep.non_monotone.into());
+        ingest_report.insert("duplicate_ts".into(), rep.duplicate_ts.into());
+        snaps
+    } else {
+        let batches = read_deltas(parquet_path).with_context(|| {
+            format!("read_deltas({})", parquet_path.display())
+        })?;
+        tracing::info!(batches = batches.len(), "ingest_complete");
+        ingest_report.insert("mode".into(), "consolidated_deltas".into());
+        ingest_report.insert("batches".into(), batches.len().into());
+        reconstruct(&batches, K_BINS_PER_SIDE).with_context(|| "book::reconstruct")?
+    };
+    let snapshots = if let Some((t0, t1)) = opts.window_ns {
+        let before = snapshots.len();
+        let kept: Vec<LobSnapshot> = snapshots
+            .into_iter()
+            .filter(|s| s.timestamp_ns >= t0 && s.timestamp_ns <= t1)
+            .collect();
+        ingest_report.insert("window_ns".into(), serde_json::json!([t0, t1]));
+        ingest_report.insert("outside_window_dropped".into(), (before - kept.len()).into());
+        kept
+    } else {
+        snapshots
+    };
+    let (snapshots, n_dedup) = if opts.dedup {
+        dedup_consecutive(snapshots)
+    } else {
+        (snapshots, 0)
+    };
+    ingest_report.insert("dedup".into(), opts.dedup.into());
+    ingest_report.insert("dedup_dropped".into(), n_dedup.into());
     let n_snapshots = snapshots.len();
-    tracing::info!(snapshots = n_snapshots, k_bins = K_BINS_PER_SIDE, "reconstruct_complete");
+    ingest_report.insert("snapshots_after_dedup".into(), n_snapshots.into());
+    tracing::info!(
+        snapshots = n_snapshots,
+        dedup_dropped = n_dedup,
+        k_bins = K_BINS_PER_SIDE,
+        "reconstruct_complete"
+    );
     anyhow::ensure!(
         n_snapshots >= 16,
         "stage 1 requires ≥ 16 valid snapshots, got {n_snapshots}"
@@ -226,14 +279,24 @@ fn run_stage_one_inner(
     //     by takens_consolidate), invariant to encoding, tight to the
     //     raw flush-time source files. `None` if the input was not
     //     produced by takens_consolidate.
-    let snapshot_sha = sha256_path(parquet_path)?;
-    let source_corpus_sha256 =
-        takens_rp::consolidate::read_source_corpus_sha256(parquet_path).with_context(|| {
-            format!(
-                "lift takens.consolidate.source_corpus_sha256 from {}",
-                parquet_path.display()
-            )
-        })?;
+    let (snapshot_sha, source_corpus_sha256) = if snapshot_input {
+        // No single file: both identifiers are the corpus SHA over the
+        // raw snapshot files (same definition as takens_consolidate).
+        let files = discover_parquet_files(parquet_path)?;
+        let corpus = takens_rp::consolidate::source_corpus_sha256_for_files(&files)
+            .with_context(|| format!("corpus sha over {}", parquet_path.display()))?;
+        (corpus.clone(), Some(corpus))
+    } else {
+        let snapshot_sha = sha256_path(parquet_path)?;
+        let source_corpus_sha256 = takens_rp::consolidate::read_source_corpus_sha256(parquet_path)
+            .with_context(|| {
+                format!(
+                    "lift takens.consolidate.source_corpus_sha256 from {}",
+                    parquet_path.display()
+                )
+            })?;
+        (snapshot_sha, source_corpus_sha256)
+    };
     let metadata = CellMetadata {
         cell: cell_id.clone(),
         info_time_threshold,
@@ -244,9 +307,14 @@ fn run_stage_one_inner(
         k_bins_per_side: K_BINS_PER_SIDE,
     };
     metadata.write_json(&layout.cell_metadata_path(&cell_id))?;
+    let ingest_report_path = layout.cell_metadata_path(&cell_id).with_file_name("ingest_report.json");
+    std::fs::write(
+        &ingest_report_path,
+        serde_json::to_string_pretty(&serde_json::Value::Object(ingest_report))?,
+    )?;
 
     // 5. Run the three bucketers.
-    let mut written_paths = vec![layout.cell_metadata_path(&cell_id)];
+    let mut written_paths = vec![layout.cell_metadata_path(&cell_id), ingest_report_path];
 
     // PhysicalBucketer (60s).
     let mut physical = PhysicalBucketer::default_60s();
@@ -302,6 +370,7 @@ fn run_stage_one_inner(
                 processed = outcome.n_processed,
                 skipped_below_min = outcome.n_skipped_below_min,
                 skipped_no_baseline = outcome.n_skipped_no_baseline,
+                skipped_too_few_vectors = outcome.n_skipped_too_few_vectors,
                 "recurrence_complete"
             );
             for p in &outcome.written {
@@ -370,6 +439,15 @@ fn run_stage_one_inner(
                 "stage_three_complete"
             );
         }
+
+        // Persist this cell's raw components so the cross-cell
+        // population score (Stage 5) can rank all cells together. The
+        // per-run `stationarity_scores.json` below only sees one cell.
+        let raws_dir = layout.stage_one_dir().join("stationarity_raws");
+        std::fs::create_dir_all(&raws_dir)?;
+        let raws_path = raws_dir.join(format!("{}.json", cell_id.as_str().replace(':', "_")));
+        std::fs::write(&raws_path, serde_json::to_string_pretty(&all_raws)?)?;
+        written_paths.push(raws_path);
 
         // Combine into per-cell Stationarity Score and persist.
         let scores = write_stationarity_scores(layout, &all_raws, &spec)?;

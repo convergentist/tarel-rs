@@ -47,7 +47,9 @@ enum Cmd {
         #[arg(long)]
         cell: String,
 
-        /// Parquet file with the LOB delta stream for the cell.
+        /// Parquet file with the consolidated LOB delta stream, or a
+        /// directory of full-snapshot parquet files (
+        /// read recursively, clocked on `source_orderbook_ts_us`).
         #[arg(short, long)]
         input: PathBuf,
 
@@ -74,6 +76,19 @@ enum Cmd {
         /// estimator, per-cell Stationarity Score.
         #[arg(long, default_value_t = false)]
         full: bool,
+
+        /// Keep consecutive identical snapshots (default: drop them
+        /// before bucketing).
+        #[arg(long, default_value_t = false)]
+        no_dedup: bool,
+
+        /// Window start, unix seconds UTC (inclusive). Requires --t1-unix.
+        #[arg(long, requires = "t1_unix")]
+        t0_unix: Option<u64>,
+
+        /// Window end, unix seconds UTC (inclusive). Requires --t0-unix.
+        #[arg(long, requires = "t0_unix")]
+        t1_unix: Option<u64>,
     },
 
     /// Run Stage-2 (Stage-4 in the proposal lexicon) — W-GAN-GP
@@ -89,8 +104,8 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         seeds: u64,
 
-        /// Per-seed wallclock budget in minutes (default 20).
-        #[arg(long, default_value_t = 20)]
+        /// Per-seed wallclock budget in minutes (default 10, spec v0.2.0).
+        #[arg(long, default_value_t = 10)]
         budget_mins: u64,
 
         /// `runs/` root directory.
@@ -119,6 +134,9 @@ fn main() -> Result<()> {
             seed,
             produce_dp_rp,
             full,
+            no_dedup,
+            t0_unix,
+            t1_unix,
         } => {
             let exp = parse_seed(&experiment_seed)?;
             let layout = RunLayout::new(&runs, exp);
@@ -146,14 +164,28 @@ fn main() -> Result<()> {
                 Manifest::read_json(&manifest_path)
                     .with_context(|| format!("read {}", manifest_path.display()))?
             } else {
-                let snap_sha = sha256_path(&input)
-                    .with_context(|| format!("sha256({})", input.display()))?;
+                let snap_sha = if input.is_dir() {
+                    let files = takens_rp::ingest::discover_parquet_files(&input)?;
+                    takens_rp::consolidate::source_corpus_sha256_for_files(&files)
+                        .with_context(|| format!("corpus sha({})", input.display()))?
+                } else {
+                    sha256_path(&input)
+                        .with_context(|| format!("sha256({})", input.display()))?
+                };
                 Manifest::new(exp, snap_sha)
             };
 
             let opts = StageOneOptions {
                 produce_dp_rp,
                 full,
+                dedup: !no_dedup,
+                window_ns: match (t0_unix, t1_unix) {
+                    (Some(a), Some(b)) => {
+                        anyhow::ensure!(a <= b, "--t0-unix must be <= --t1-unix");
+                        Some((a * 1_000_000_000, b * 1_000_000_000 + 999_999_999))
+                    }
+                    _ => None,
+                },
                 ..Default::default()
             };
             let outcome = run_stage_one_with_opts(

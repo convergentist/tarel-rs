@@ -120,9 +120,55 @@ pub struct RecurrenceOutcome {
     pub clock: Clock,
     pub n_buckets_in: usize,
     pub n_processed: usize,
+    /// Dropped by the Stage-1 snapshot floor (`dropped_below_min`).
     pub n_skipped_below_min: usize,
+    /// No per-window baseline (zero-volume first snapshot, Layer-2 #1).
     pub n_skipped_no_baseline: usize,
+    /// Fewer than 2 vectors after vectorization.
+    pub n_skipped_too_few_vectors: usize,
     pub written: Vec<PathBuf>,
+}
+
+/// Why a bucket did or did not reach the recurrence writer. One line per
+/// bucket goes to `bucket_reasons.jsonl` (Table 1 accounting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BucketReason {
+    Recorded,
+    DroppedBelowMin,
+    NoBaseline,
+    TooFewVectors,
+}
+
+/// One `bucket_reasons.jsonl` line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BucketReasonRecord {
+    pub idx: usize,
+    pub window: u64,
+    pub n_snapshots: usize,
+    pub truncated_at_window_boundary: bool,
+    pub reason: BucketReason,
+    /// Headline achieved RR (only for `recorded`).
+    pub achieved_rr: Option<f64>,
+}
+
+/// Table 1 identity: every enumerated bucket has exactly one reason.
+pub fn check_bucket_accounting(o: &RecurrenceOutcome) -> Result<()> {
+    let sum = o.n_processed
+        + o.n_skipped_below_min
+        + o.n_skipped_no_baseline
+        + o.n_skipped_too_few_vectors;
+    anyhow::ensure!(
+        sum == o.n_buckets_in,
+        "bucket accounting broken for {}: in={} != recorded {} + below_min {} + no_baseline {} + too_few {}",
+        o.clock.as_str(),
+        o.n_buckets_in,
+        o.n_processed,
+        o.n_skipped_below_min,
+        o.n_skipped_no_baseline,
+        o.n_skipped_too_few_vectors
+    );
+    Ok(())
 }
 
 /// Main entry point — produce the Stage-2 artifacts for one
@@ -163,22 +209,44 @@ pub fn produce_recurrence_artifacts(
         })?,
     );
 
+    let reasons_path = dir.join("bucket_reasons.jsonl");
+    let mut reason_writer = std::io::BufWriter::new(
+        std::fs::File::create(&reasons_path)
+            .with_context(|| format!("create {}", reasons_path.display()))?,
+    );
+    let mut write_reason = |idx: usize, bucket: &Bucket, reason: BucketReason, rr: Option<f64>| -> Result<()> {
+        use std::io::Write;
+        let rec = BucketReasonRecord {
+            idx,
+            window: bucket.window.0,
+            n_snapshots: bucket.snapshots.len(),
+            truncated_at_window_boundary: bucket.truncated_at_window_boundary,
+            reason,
+            achieved_rr: rr,
+        };
+        writeln!(reason_writer, "{}", serde_json::to_string(&rec)?)?;
+        Ok(())
+    };
+
     let mut sanity_tiles: Vec<Array2<f32>> = Vec::with_capacity(SANITY_GRID_TILES);
-    let mut written = vec![buckets_jsonl_path.clone()];
+    let mut written = vec![buckets_jsonl_path.clone(), reasons_path.clone()];
 
     let mut n_processed = 0;
     let mut n_skipped_below_min = 0;
     let mut n_skipped_no_baseline = 0;
+    let mut n_skipped_too_few_vectors = 0;
 
     for (idx, bucket) in buckets.iter().enumerate() {
         if bucket.dropped_below_min {
             n_skipped_below_min += 1;
+            write_reason(idx, bucket, BucketReason::DroppedBelowMin, None)?;
             continue;
         }
         let baseline = match bucket.baseline {
             Some(b) => b,
             None => {
                 n_skipped_no_baseline += 1;
+                write_reason(idx, bucket, BucketReason::NoBaseline, None)?;
                 continue;
             }
         };
@@ -188,7 +256,8 @@ pub fn produce_recurrence_artifacts(
             .with_context(|| format!("vectorize_with_baseline @ bucket {idx}"))?;
 
         if vectors.len() < 2 {
-            n_skipped_below_min += 1;
+            n_skipped_too_few_vectors += 1;
+            write_reason(idx, bucket, BucketReason::TooFewVectors, None)?;
             continue;
         }
 
@@ -261,7 +330,15 @@ pub fn produce_recurrence_artifacts(
         }
 
         n_processed += 1;
+        write_reason(idx, bucket, BucketReason::Recorded, Some(headline.achieved_rr))?;
     }
+
+    drop(write_reason);
+    reason_writer
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("flush bucket_reasons.jsonl: {}", e.error()))?
+        .sync_all()
+        .ok();
 
     bucket_writer
         .into_inner()
@@ -287,14 +364,17 @@ pub fn produce_recurrence_artifacts(
         written.push(png_path);
     }
 
-    Ok(RecurrenceOutcome {
+    let outcome = RecurrenceOutcome {
         clock,
         n_buckets_in: buckets.len(),
         n_processed,
         n_skipped_below_min,
         n_skipped_no_baseline,
+        n_skipped_too_few_vectors,
         written,
-    })
+    };
+    check_bucket_accounting(&outcome)?;
+    Ok(outcome)
 }
 
 /// Helper used by the Stage-2 verification harness to dehydrate a DP
@@ -318,6 +398,24 @@ pub const STATE_DIM_PIN: usize = 2 * K_BINS_PER_SIDE;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn outcome(i: usize, p: usize, b: usize, nb: usize, t: usize) -> RecurrenceOutcome {
+        RecurrenceOutcome {
+            clock: Clock::InfoTime,
+            n_buckets_in: i,
+            n_processed: p,
+            n_skipped_below_min: b,
+            n_skipped_no_baseline: nb,
+            n_skipped_too_few_vectors: t,
+            written: vec![],
+        }
+    }
+
+    #[test]
+    fn bucket_accounting_identity_holds() {
+        assert!(check_bucket_accounting(&outcome(50, 40, 0, 10, 0)).is_ok());
+        assert!(check_bucket_accounting(&outcome(50, 40, 0, 0, 0)).is_err());
+    }
 
     #[test]
     fn bitvec_round_trip_small() {

@@ -37,7 +37,7 @@ use takens_stats::{
     compute_stationarity_score,
     hierarchical::{compute_hierarchical_variance_ratio, HierarchicalVarianceRatio},
     hill::hill_estimate,
-    ks::ks_session_pair_series,
+    ks::ks_session_pair_series_with_window,
     score::{ComponentKind, RawScalar},
     spec::StationarityScoreSpec,
 };
@@ -226,8 +226,13 @@ pub fn run_stage_three_for_clock(
             .filter(|(_, v)| v.is_finite())
             .collect();
 
-        // --- KS over 8h sessions ---
-        let series = ks_session_pair_series(&obs, spec.ks_bootstrap_b, rng_seed.wrapping_add(scalar_idx as u64));
+        // --- KS over sessions of `spec.session_window_ns` (6h in v0.2.0) ---
+        let series = ks_session_pair_series_with_window(
+            &obs,
+            spec.ks_bootstrap_b,
+            rng_seed.wrapping_add(scalar_idx as u64),
+            spec.session_window_ns,
+        );
         let ks_entries: Vec<KsSeriesEntry> = series
             .iter()
             .map(|(sa, sb, r)| KsSeriesEntry {
@@ -352,9 +357,10 @@ pub fn run_stage_three_for_clock(
 /// matches the in-code v0.1.0. Hard-errors on mismatch (R10.1 contract
 /// — Stage-5 will do the same check across runs).
 pub fn write_and_verify_stationarity_spec(layout: &RunLayout) -> Result<StationarityScoreSpec> {
-    let spec = StationarityScoreSpec::v0_1_0();
+    // v0.2.0 = v0.1.0 with 6-hour sessions.
+    let spec = StationarityScoreSpec::v0_2_0();
     spec.validate()
-        .map_err(|e| anyhow::anyhow!("StationarityScoreSpec::v0_1_0 failed validation: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("StationarityScoreSpec::v0_2_0 failed validation: {e}"))?;
     let path = layout.stationarity_spec_path();
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     std::fs::write(&path, spec.to_json_pretty()?)?;

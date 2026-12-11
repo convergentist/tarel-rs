@@ -74,8 +74,8 @@ pub fn run_stage_two(
     );
     let _e = span.enter();
 
-    // Pre-register the spec.
-    let spec = StabilityScoreSpec::v0_1_0();
+    // Pre-register the spec (v0.2.0: 1k-step checkpoints, 10-min budget).
+    let spec = StabilityScoreSpec::v0_2_0();
     spec.validate()
         .map_err(|e| anyhow::anyhow!("StabilityScoreSpec validation failed: {e}"))?;
     let spec_path = layout.stability_spec_path();
