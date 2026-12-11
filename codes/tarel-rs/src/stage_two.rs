@@ -40,8 +40,11 @@ pub struct StageTwoOptions {
     pub experiment: ExperimentSeed,
     pub cells: Vec<Cell>,
     pub n_seeds: u64,
-    /// Per-seed wallclock budget in minutes (default 20).
+    /// Per-seed wallclock budget in minutes. 0 with `steps` set = no
+    /// wallclock bound.
     pub budget_mins: u64,
+    /// Fixed generator-step count per seed.
+    pub steps: Option<u64>,
     /// Override clocks; defaults to all three.
     pub clocks: Option<Vec<String>>,
 }
@@ -74,7 +77,7 @@ pub fn run_stage_two(
     );
     let _e = span.enter();
 
-    // Pre-register the spec (v0.2.0: 1k-step checkpoints, 10-min budget).
+    // Pre-register the spec (v0.2.0: 500 generator steps, 100-step checkpoints).
     let spec = StabilityScoreSpec::v0_2_0();
     spec.validate()
         .map_err(|e| anyhow::anyhow!("StabilityScoreSpec validation failed: {e}"))?;
@@ -85,7 +88,7 @@ pub fn run_stage_two(
     std::fs::write(&spec_path, spec.to_json_pretty()?)?;
 
     // Pick the device once.
-    let device = tch::Device::cuda_if_available();
+    let device = logan::device::pick_device();
     tracing::info!(device = ?device, "tch_device");
 
     let clocks: Vec<String> = opts
@@ -144,6 +147,7 @@ pub fn run_stage_two(
                 let train_opts = TrainOpts {
                     config: cfg,
                     budget_mins: opts.budget_mins,
+                    max_generator_steps: opts.steps,
                     seed: derived,
                     cell: format!("{cell_id}|{clock}"),
                     out_dir: out_dir.clone(),

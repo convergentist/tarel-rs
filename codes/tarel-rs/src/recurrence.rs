@@ -64,6 +64,7 @@ pub struct BucketRecord {
     pub truncated_at_window_boundary: bool,
     pub dropped_below_min: bool,
     /// DP upper-triangular entries (length n*(n-1)/2), f32.
+    #[serde(default)]
     pub dp_uppertri: Vec<f32>,
     /// RP @ headline RR (0.05), packed bit-vec over upper-triangle.
     pub rp_headline: BitVec,
@@ -191,6 +192,7 @@ pub fn produce_recurrence_artifacts(
     buckets: &[Bucket],
     metric: DistanceMetric,
     alpha: f64,
+    keep_dp: bool,
 ) -> Result<RecurrenceOutcome> {
     let dir = layout
         .stage_one_dir()
@@ -277,7 +279,11 @@ pub fn produce_recurrence_artifacts(
         let (norm_arr, norm_scale) = resampled.normalize_per_bucket();
 
         // Persist BucketRecord (DP + both RPs) as JSON-line.
-        let dp_uppertri: Vec<f32> = dp.data.iter().map(|&x| x as f32).collect();
+        let dp_uppertri: Vec<f32> = if keep_dp {
+            dp.data.iter().map(|&x| x as f32).collect()
+        } else {
+            Vec::new()
+        };
         let record = BucketRecord {
             idx,
             window: bucket.window.0,

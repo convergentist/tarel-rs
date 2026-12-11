@@ -82,6 +82,10 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         no_dedup: bool,
 
+        /// Store the full DP upper triangle in buckets.jsonl.
+        #[arg(long, default_value_t = false)]
+        keep_dp: bool,
+
         /// Window start, unix seconds UTC (inclusive). Requires --t1-unix.
         #[arg(long, requires = "t1_unix")]
         t0_unix: Option<u64>,
@@ -104,9 +108,15 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         seeds: u64,
 
-        /// Per-seed wallclock budget in minutes (default 10, spec v0.2.0).
-        #[arg(long, default_value_t = 10)]
+        /// Per-seed wallclock budget in minutes. 0 = no wallclock bound
+        /// when --steps is set.
+        #[arg(long, default_value_t = 0)]
         budget_mins: u64,
+
+        /// Fixed generator-step count per seed. Default 500 (spec v0.2.0).
+        /// 0 = wallclock-bounded run.
+        #[arg(long, default_value_t = 500)]
+        steps: u64,
 
         /// `runs/` root directory.
         #[arg(long, default_value = "runs")]
@@ -135,6 +145,7 @@ fn main() -> Result<()> {
             produce_dp_rp,
             full,
             no_dedup,
+            keep_dp,
             t0_unix,
             t1_unix,
         } => {
@@ -179,6 +190,7 @@ fn main() -> Result<()> {
                 produce_dp_rp,
                 full,
                 dedup: !no_dedup,
+                keep_dp,
                 window_ns: match (t0_unix, t1_unix) {
                     (Some(a), Some(b)) => {
                         anyhow::ensure!(a <= b, "--t0-unix must be <= --t1-unix");
@@ -207,6 +219,7 @@ fn main() -> Result<()> {
             cells,
             seeds,
             budget_mins,
+            steps,
             runs,
             experiment_seed,
             clocks,
@@ -221,6 +234,7 @@ fn main() -> Result<()> {
                 runs_root = %runs.display(),
                 seeds,
                 budget_mins,
+                steps,
                 "tarel_stage_two_start"
             );
 
@@ -244,6 +258,7 @@ fn main() -> Result<()> {
                 cells: cell_objs,
                 n_seeds: seeds,
                 budget_mins,
+                steps: (steps > 0).then_some(steps),
                 clocks: clocks.map(|s| {
                     s.split(',').map(|p| p.trim().to_string()).collect()
                 }),

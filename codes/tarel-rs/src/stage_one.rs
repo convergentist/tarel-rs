@@ -96,6 +96,7 @@ pub struct StageOneOptions {
     /// Optional inclusive time window `[t0, t1]` in ns (UTC epoch).
     /// Snapshots outside it are dropped before dedup and bucketing.
     pub window_ns: Option<(u64, u64)>,
+    pub keep_dp: bool,
 }
 
 impl Default for StageOneOptions {
@@ -107,6 +108,7 @@ impl Default for StageOneOptions {
             alpha: 0.5,
             dedup: true,
             window_ns: None,
+            keep_dp: false,
         }
     }
 }
@@ -363,6 +365,7 @@ fn run_stage_one_inner(
                 buckets,
                 opts.metric,
                 opts.alpha,
+                opts.keep_dp,
             )?;
             tracing::info!(
                 clock = clock.as_str(),
