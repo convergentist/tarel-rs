@@ -24,6 +24,7 @@ use tarel::logging;
 use tarel::manifest::Manifest;
 use tarel::seed::ExperimentSeed;
 use tarel::stage_one::{StageOneOptions, run_stage_one_with_opts};
+use tarel::stage_three::rescore_stage_three;
 use tarel::stage_two::{StageTwoOptions, run_stage_two};
 use tarel::util::sha256_path;
 
@@ -72,7 +73,7 @@ enum Cmd {
         produce_dp_rp: bool,
 
         /// Run the full Stage-3 statistical pass: per-bucket RQA scalars,
-        /// KS over 8h sessions, hierarchical variance ratio, Hill
+        /// KS over 6h sessions, between-session variance share, Hill
         /// estimator, per-cell Stationarity Score.
         #[arg(long, default_value_t = false)]
         full: bool,
@@ -130,6 +131,27 @@ enum Cmd {
         /// (default: physical,event,info_time).
         #[arg(long)]
         clocks: Option<String>,
+    },
+
+    /// Recompute the Stage-3 statistics of every cell from the stored
+    /// per-bucket RQA scalars of an existing run, into a separate runs
+    /// root. Writes `stage_one/stationarity_raws/` for Stage 5.
+    RescoreStageThree {
+        /// `runs/` root holding `stage_one/recurrence/` of the source run.
+        #[arg(long)]
+        runs: PathBuf,
+
+        /// `runs/` root for the recomputed artifacts. Must differ from --runs.
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Top-level experiment seed (decimal or `0x`-prefixed hex).
+        #[arg(long, default_value = "0")]
+        experiment_seed: String,
+
+        /// Per-cell seed used by Stage 1. Defaults to 0.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
     },
 }
 
@@ -271,6 +293,33 @@ fn main() -> Result<()> {
                 stability_scores_path = %outcome.stability_scores_path.display(),
                 "tarel_stage_two_done"
             );
+        }
+
+        Cmd::RescoreStageThree {
+            runs,
+            out,
+            experiment_seed,
+            seed,
+        } => {
+            let exp = parse_seed(&experiment_seed)?;
+            let src = RunLayout::new(&runs, exp);
+            let dst = RunLayout::new(&out, exp);
+            anyhow::ensure!(
+                src.run_dir != dst.run_dir,
+                "--out must differ from --runs"
+            );
+            std::fs::create_dir_all(&dst.run_dir)?;
+            logging::init(&dst.orchestrator_log())?;
+            tracing::info!(
+                experiment_seed = exp.0,
+                runs_root = %runs.display(),
+                out_root = %out.display(),
+                seed,
+                "tarel_rescore_start"
+            );
+            let written = rescore_stage_three(&src, &dst, seed)?;
+            tracing::info!(n_written = written.len(), "tarel_rescore_done");
+            println!("rescore done: {} files under {}", written.len(), dst.run_dir.display());
         }
     }
     Ok(())

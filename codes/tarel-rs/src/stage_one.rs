@@ -80,7 +80,7 @@ pub struct StageOneOptions {
     /// normalized tensors + PNG sanity grids) for every (clock, bucket).
     pub produce_dp_rp: bool,
     /// Run the full Stage-3 statistical pass: per-bucket RQA scalars,
-    /// KS over 8h sessions, hierarchical variance ratio, Hill estimator,
+    /// KS over 6h sessions, between-session variance share, Hill estimator,
     /// per-cell Stationarity Score. Implies `produce_dp_rp = false`
     /// for the Stage-3 work (Stage-3 reuses the bucket-level pipeline
     /// internally). When both are true, Stage 2 artifacts are also
